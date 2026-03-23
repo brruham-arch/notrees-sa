@@ -50,13 +50,30 @@ static bool isTreeModel(int modelId) {
 // ── Original + Hook ───────────────────────────────────────────
 static void (*orig_AddEntity)(void* renderer, void* entity, float dist) = nullptr;
 
+static int  g_logCount  = 0;
+static bool g_logDone   = false;
+
 static void hooked_AddEntity(void* renderer, void* entity, float dist) {
     if (entity) {
-        // Model ID ada di CEntity + 0x22 (short)
-        int modelId = *(short*)((uintptr_t)entity + 0x22);
-        if (isTreeModel(modelId)) {
-            return; // skip render pohon
+        // Coba beberapa offset untuk model ID
+        short id1 = *(short*)((uintptr_t)entity + 0x22);
+        short id2 = *(short*)((uintptr_t)entity + 0x58);
+        short id3 = *(short*)((uintptr_t)entity + 0x08);
+
+        // Log 200 model ID pertama untuk analisis
+        if (!g_logDone && g_logCount < 200) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "[ID] +0x22=%d +0x58=%d +0x08=%d",
+                id1, id2, id3);
+            writeLog(buf);
+            g_logCount++;
+            if (g_logCount >= 200) {
+                g_logDone = true;
+                writeLog("[LOG] Selesai, cek notrees.log");
+            }
         }
+
+        if (isTreeModel(id1)) return;
     }
     orig_AddEntity(renderer, entity, dist);
 }
