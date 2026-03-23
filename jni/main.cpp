@@ -88,7 +88,7 @@ static bool hookFunction(uintptr_t addr, void* hookFn, void** origFn) {
     jumpBack[0] = 0xF000F8DF;
     jumpBack[1] = (uint32_t)(raw + 8) | 1u;
     memcpy(t + 8, jumpBack, 8);
-    __builtin___clear_cache(t, t+16);
+    __builtin___clear_cache((char*)t, (char*)(t+16));
 
     *origFn = (void*)((uintptr_t)tramp | 1u);
 
