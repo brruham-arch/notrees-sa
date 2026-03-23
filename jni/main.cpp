@@ -11,13 +11,8 @@
 #define TAG "NoTrees"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 
-// ── Offset di libGTASA.so ─────────────────────────────────────
-// CPlantMgr::Update — mengurus semua pohon/tanaman di dunia
-#define OFF_PLANTMGR_UPDATE     0x2CE0B0  // size 324
-// CPlantLocTri::Add — tambah lokasi pohon baru
-#define OFF_PLANTLOCTRI_ADD     0x2CEB70  // size 796
-// CGrassRenderer::FlushTriPlantBuffer — render rumput & pohon kecil
-#define OFF_GRASSRENDER_FLUSH   0x2CD144  // size 80
+// CRenderer::AddEntityToRenderList(CEntity*, float)
+#define OFF_ADD_ENTITY  0x410F98
 
 static void writeLog(const char* msg) {
     FILE* f = fopen("/sdcard/notrees.log", "a");
@@ -39,22 +34,75 @@ static uintptr_t getLibBase(const char* name) {
     return (base == (uintptr_t)-1) ? 0 : base;
 }
 
-// ── Patch: tulis instruksi "BX LR" (return immediately) ───────
-// Thumb: BX LR = 0x70 0x47
-// Ini membuat fungsi langsung return tanpa melakukan apapun
-static bool patchReturnEarly(uintptr_t addr) {
+// ── Model ID range pohon di GTA SA ────────────────────────────
+// Verified dari GTA SA model list
+static bool isTreeModel(int modelId) {
+    // Pohon besar (trees)
+    if (modelId >= 600 && modelId <= 699) return true;
+    if (modelId >= 720 && modelId <= 749) return true;
+    // Palm trees
+    if (modelId >= 750 && modelId <= 789) return true;
+    // Small plants/bushes
+    if (modelId >= 790 && modelId <= 799) return true;
+    return false;
+}
+
+// ── Original + Hook ───────────────────────────────────────────
+static void (*orig_AddEntity)(void* renderer, void* entity, float dist) = nullptr;
+
+static void hooked_AddEntity(void* renderer, void* entity, float dist) {
+    if (entity) {
+        // Model ID ada di CEntity + 0x22 (short)
+        int modelId = *(short*)((uintptr_t)entity + 0x22);
+        if (isTreeModel(modelId)) {
+            return; // skip render pohon
+        }
+    }
+    orig_AddEntity(renderer, entity, dist);
+}
+
+// ── Trampoline yang benar ──────────────────────────────────────
+// Simpan 8 bytes original, buat trampoline di allocated memory
+static uint8_t origBytes[8];
+static uint8_t trampolineBuf[16];
+
+static bool hookFunction(uintptr_t addr, void* hookFn, void** origFn) {
     uintptr_t raw  = addr & ~1u;
     uintptr_t page = raw & ~((uintptr_t)(getpagesize()-1));
 
-    if (mprotect((void*)page, getpagesize(),
+    // 1. Simpan original bytes
+    memcpy(origBytes, (void*)raw, 8);
+
+    // 2. Buat trampoline: original bytes + jump back
+    // Alokasi memory executable
+    void* tramp = mmap(nullptr, 32,
+        PROT_READ|PROT_WRITE|PROT_EXEC,
+        MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) return false;
+
+    uint8_t* t = (uint8_t*)tramp;
+    // Copy 8 bytes original
+    memcpy(t, (void*)raw, 8);
+    // LDR PC, [PC, #0] → jump ke raw+8
+    uint32_t jumpBack[2];
+    jumpBack[0] = 0xF000F8DF;
+    jumpBack[1] = (uint32_t)(raw + 8) | 1u;
+    memcpy(t + 8, jumpBack, 8);
+    __builtin___clear_cache(t, t+16);
+
+    *origFn = (void*)((uintptr_t)tramp | 1u);
+
+    // 3. Patch fungsi asli dengan jump ke hook
+    if (mprotect((void*)page, getpagesize()*2,
                  PROT_READ|PROT_WRITE|PROT_EXEC) != 0) return false;
 
-    // Thumb BX LR = 70 47
-    ((uint8_t*)raw)[0] = 0x70;
-    ((uint8_t*)raw)[1] = 0x47;
+    uint32_t patch[2];
+    patch[0] = 0xF000F8DF;
+    patch[1] = (uint32_t)(uintptr_t)hookFn | 0u;
+    memcpy((void*)raw, patch, 8);
+    __builtin___clear_cache((char*)raw, (char*)(raw+8));
 
-    __builtin___clear_cache((char*)raw, (char*)(raw+2));
-    mprotect((void*)page, getpagesize(), PROT_READ|PROT_EXEC);
+    mprotect((void*)page, getpagesize()*2, PROT_READ|PROT_EXEC);
     return true;
 }
 
@@ -71,36 +119,17 @@ static void onLoad() {
     if (!base) { writeLog("[Init] libGTASA.so NOT FOUND!"); return; }
 
     char buf[128];
-    snprintf(buf, sizeof(buf), "[Init] libGTASA base = 0x%x", (unsigned)base);
+    snprintf(buf, sizeof(buf), "[Init] base = 0x%x", (unsigned)base);
     writeLog(buf);
 
-    // Patch 1: CPlantMgr::Update → return immediately
-    // Ini menghentikan semua update pohon/tanaman
-    uintptr_t addrUpdate = base + OFF_PLANTMGR_UPDATE;
-    if (patchReturnEarly(addrUpdate | 1)) {
-        writeLog("[Patch] CPlantMgr::Update → NOP OK");
+    uintptr_t addr = base + OFF_ADD_ENTITY;
+    if (hookFunction(addr | 1,
+                     (void*)hooked_AddEntity,
+                     (void**)&orig_AddEntity)) {
+        writeLog("[Hook] AddEntityToRenderList OK");
     } else {
-        writeLog("[Patch] CPlantMgr::Update FAILED");
+        writeLog("[Hook] AddEntityToRenderList FAILED");
     }
 
-    // Patch 2: CPlantLocTri::Add → return immediately
-    // Mencegah pohon baru ditambahkan ke dunia
-    uintptr_t addrAdd = base + OFF_PLANTLOCTRI_ADD;
-    if (patchReturnEarly(addrAdd | 1)) {
-        writeLog("[Patch] CPlantLocTri::Add → NOP OK");
-    } else {
-        writeLog("[Patch] CPlantLocTri::Add FAILED");
-    }
-
-    // Patch 3: CGrassRenderer::FlushTriPlantBuffer → return immediately
-    // Menghentikan render rumput dan pohon kecil
-    uintptr_t addrFlush = base + OFF_GRASSRENDER_FLUSH;
-    if (patchReturnEarly(addrFlush | 1)) {
-        writeLog("[Patch] CGrassRenderer::Flush → NOP OK");
-    } else {
-        writeLog("[Patch] CGrassRenderer::Flush FAILED");
-    }
-
-    writeLog("[Init] NoTrees siap! Semua pohon & tanaman dihapus.");
-    writeLog("[Info] Cek /sdcard/notrees.log");
+    writeLog("[Init] NoTrees siap!");
 }
